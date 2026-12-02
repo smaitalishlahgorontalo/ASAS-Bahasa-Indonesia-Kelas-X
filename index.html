@@ -1261,7 +1261,7 @@
 
       showLoading("Menghubungkan Server Ujian...", "Mengambil daftar nama siswa dan mata pelajaran dari Google Spreadsheet.");
       try {
-        const response = await fetch(GAS_URL, { method: "GET" });
+        const response = await fetch(GAS_URL, { method: "GET", redirect: "follow" });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const data = await response.json();
 
@@ -2142,43 +2142,75 @@
       const receiptCode = `ASAS26-${now.getTime().toString(36).toUpperCase().slice(-6)}`;
 
       const payload = {
-        timestamp: now.toISOString(),
+        timestamp: timestampLocal,
+        iso_timestamp: now.toISOString(),
         waktuLokal: timestampLocal,
         sekolah: EXAM_CONFIG.schoolName,
         asesmen: EXAM_CONFIG.assessmentName,
         kelasFase: EXAM_CONFIG.gradePhase,
+        kelas_fase: EXAM_CONFIG.gradePhase,
         namaSiswa: examState.studentName,
+        nama_siswa: examState.studentName,
         mataPelajaran: examState.subject,
+        mata_pelajaran: examState.subject,
         skorObjektif: evaluation.skorObjektif,
+        skor_objektif: evaluation.skorObjektif,
         jumlahBenar: evaluation.jumlahBenar,
+        jumlah_benar: evaluation.jumlahBenar,
         totalSoal: evaluation.totalSoal,
+        total_soal_objektif: evaluation.totalSoal,
         detailJawaban: JSON.stringify(evaluation.detailJawaban),
+        detail_jawaban: JSON.stringify(evaluation.detailJawaban),
         jumlahPindahTab: examState.tabViolations,
+        jumlah_pindah_tab: examState.tabViolations,
         durasiPengerjaan: durationFormatted,
+        durasi_pengerjaan: durationFormatted,
         durasiDetik: usedSeconds,
-        kodeBukti: receiptCode
+        durasi_detik: usedSeconds,
+        kodeBukti: receiptCode,
+        kode_bukti: receiptCode
       };
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 25000); // Batas tunggu 25 detik
 
       try {
         if (isGasConfigured()) {
           // Menggunakan Content-Type text/plain agar bebas dari kendala CORS preflight pada Google Apps Script
           const response = await fetch(GAS_URL, {
             method: "POST",
+            redirect: "follow",
+            signal: controller.signal,
             headers: {
               "Content-Type": "text/plain;charset=utf-8"
             },
             body: JSON.stringify(payload)
           });
+          clearTimeout(timeoutId);
 
           if (!response.ok) {
-            throw new Error(`Server merespons dengan status ${response.status}`);
+            throw new Error(`Server merespons dengan status HTTP ${response.status}`);
+          }
+
+          const resText = await response.text();
+          let resJson;
+          try {
+            resJson = JSON.parse(resText);
+          } catch {
+            throw new Error("Respons server bukan JSON valid (periksa izin akses Web App GAS 'Siapa saja').");
+          }
+
+          if (resJson && resJson.status === "error") {
+            throw new Error(resJson.message || "Server gagal menyimpan jawaban.");
           }
         } else {
+          clearTimeout(timeoutId);
           // Simulasi jeda simpan saat GAS_URL belum diatur
           await new Promise((resolve) => setTimeout(resolve, 900));
         }
 
         // Tandai selesai agar tidak bisa mengerjakan ulang & hapus sesi aktif
+        localStorage.removeItem(EXAM_CONFIG.storageStateKey + "_pending");
         recordCompletedExamToStorage(examState.studentName, examState.subject, receiptCode);
         clear9yMnTm4NSzvG9rrwjM2ec8xZgh1cafXH8();
         examState.isActive = false;
@@ -2188,7 +2220,18 @@
         // Tampilkan Halaman Bukti Pengumpulan (TANPA menampilkan skor/nilai ke siswa)
         showSubmissionReceipt(payload);
       } catch (err) {
+        clearTimeout(timeoutId);
         console.error("Gagal mengirim jawaban ke server:", err);
+        const errorDetail = err.name === "AbortError"
+          ? "Waktu tunggu server habis (25 detik). Periksa koneksi internet lalu coba lagi."
+          : (err.message || "Tidak dapat terhubung ke server.");
+
+        try {
+          localStorage.setItem(EXAM_CONFIG.storageStateKey + "_pending", JSON.stringify(payload));
+        } catch (e) {
+          console.warn("Gagal menyimpan cadangan payload:", e);
+        }
+
         isSubmitting = false;
         hideLoading();
 
@@ -2196,10 +2239,29 @@
           type: "danger",
           title: "Gagal Mengirim Jawaban ke Server",
           bodyHtml: `
-            <p>Koneksi internet terganggu saat mengirim jawaban ke server sekolah. Jangan khawatir, seluruh jawaban Anda masih tersimpan aman di perangkat ini.</p>
-            <p class="text-xs text-slate-500">Pastikan koneksi internet aktif, lalu tekan tombol <strong>Coba Kirim Ulang</strong>.</p>
+            <p>Koneksi internet terganggu saat mengirim jawaban ke server sekolah. Jangan khawatir, seluruh jawaban Anda <strong>masih tersimpan aman</strong> di perangkat ini.</p>
+            <div class="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-mono break-words">
+              Detail: ${errorDetail}
+            </div>
+            <p class="text-xs text-slate-500">Pastikan koneksi internet aktif lalu tekan <strong>Coba Kirim Ulang</strong>, atau unduh file cadangan jawaban untuk diserahkan ke pengawas.</p>
           `,
           buttons: [
+            {
+              label: "Unduh Cadangan (.json)",
+              className: "px-4 py-2.5 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-800 font-semibold text-sm",
+              onClick: () => {
+                const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                const safeName = String(payload.namaSiswa || "Siswa").replace(/[^a-zA-Z0-9_-]+/g, "_");
+                a.href = url;
+                a.download = `Cadangan_Jawaban_X_${safeName}_${payload.kodeBukti}.json`;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+              }
+            },
             {
               label: "Coba Kirim Ulang",
               className: "px-5 py-2.5 rounded-xl bg-brand-700 hover:bg-brand-800 text-white font-semibold text-sm",
